@@ -298,73 +298,129 @@ def normalize_punching(raw):
 
 @st.cache_data(show_spinner=False)
 def build_daily_report(punches, duty_hours=9):
-    """Pair each day's first IN with its last valid OUT, including a next-day OUT."""
+    """Vectorized daily attendance and overnight shift pairing."""
     if punches.empty:
         return pd.DataFrame()
     x = punches.copy()
     x["Date"] = pd.to_datetime(x["Transaction Date"], errors="coerce").dt.normalize()
-    x["Punch Timestamp"] = x.apply(
-        lambda r: pd.Timestamp.combine(r["Date"].date(), r["Time Parsed"])
-        if pd.notna(r["Date"]) and r["Time Parsed"] is not None and not pd.isna(r["Time Parsed"])
-        else pd.NaT, axis=1
-    )
+    x["Punch Timestamp"] = x["Date"] + pd.to_timedelta(x["Time Parsed"].astype(str), errors="coerce")
     x = x.dropna(subset=["Date", "Punch Timestamp"])
-    x["ENTRY/EXIT"] = x["ENTRY/EXIT"].apply(normalize_direction)
-    rows = []
-    consumed_out_ids = set()
-    for code, emp in x.groupby("Employee Code", sort=False):
-        emp = emp.sort_values("Punch Timestamp")
-        in_rows = emp[emp["ENTRY/EXIT"] == "IN"]
-        out_rows = emp[emp["ENTRY/EXIT"] == "OUT"]
-        in_dates = sorted(in_rows["Date"].dropna().unique())
-        for i, anchor_date in enumerate(in_dates):
-            day_ins = in_rows[in_rows["Date"] == anchor_date]
-            first_in_row = day_ins.iloc[0]
-            first_in = first_in_row["Punch Timestamp"]
-            next_in = None
-            if i + 1 < len(in_dates):
-                next_in = in_rows[in_rows["Date"] == in_dates[i + 1]].iloc[0]["Punch Timestamp"]
-            eligible = out_rows[out_rows["Punch Timestamp"] > first_in]
-            if next_in is not None:
-                eligible = eligible[eligible["Punch Timestamp"] < next_in]
-            eligible = eligible[eligible["Punch Timestamp"] <= first_in + pd.Timedelta(hours=24)]
-            last_out_row = eligible.iloc[-1] if not eligible.empty else None
-            last_out = last_out_row["Punch Timestamp"] if last_out_row is not None else pd.NaT
-            if last_out_row is not None:
-                consumed_out_ids.add(last_out_row.name)
-            work = last_out - first_in if pd.notna(last_out) else pd.NaT
-            duty = timedelta(hours=float(duty_hours))
-            ot = max(work - duty, timedelta(0)) if pd.notna(work) else timedelta(0)
-            short = max(duty - work, timedelta(0)) if pd.notna(work) else timedelta(0)
-            rows.append({
-                "Employee Code": str(code), "Employee Name": first_in_row["Employee Name"],
-                "Department": first_in_row["Department"], "Location": first_in_row["Location Name"],
-                "Date": pd.Timestamp(anchor_date).date(),
-                "First IN": first_in.time(), "Last OUT": last_out.time() if pd.notna(last_out) else None,
-                "Working Hours": work, "Duty Hours": duty, "OT Hours": ot, "Short Hours": short,
-                "IN Punches": int(len(day_ins)),
-                "OUT Punches": int(((emp["Date"] == anchor_date) & (emp["ENTRY/EXIT"] == "OUT")).sum()),
-                "Status": "Present"
+    x["Employee Code"] = x["Employee Code"].astype(str)
+    x["ENTRY/EXIT"] = x["ENTRY/EXIT"].astype(str).str.strip().str.upper()
+    x = x.sort_values(["Employee Code", "Punch Timestamp"], kind="mergesort")
+    ins = x[x["ENTRY/EXIT"] == "IN"].copy()
+    outs = x[x["ENTRY/EXIT"] == "OUT"].copy()
+    duty = pd.Timedelta(hours=float(duty_hours))
+    if ins.empty:
+        if outs.empty:
+            return pd.DataFrame()
+        absent = outs.drop_duplicates(["Employee Code", "Date"], keep="first")
+        result = pd.DataFrame({
+            "Employee Code": absent["Employee Code"].to_numpy(),
+            "Employee Name": absent["Employee Name"].to_numpy(),
+            "Department": absent["Department"].to_numpy(),
+            "Location": absent["Location Name"].to_numpy(),
+            "Date": absent["Date"].dt.date.to_numpy(),
+            "First IN": None,
+            "Last OUT": absent["Punch Timestamp"].dt.time.to_numpy(),
+            "Working Hours": "",
+            "Duty Hours": format_td(duty),
+            "OT Hours": format_td(pd.Timedelta(0)),
+            "Short Hours": format_td(pd.Timedelta(0)),
+            "IN Punches": 0,
+            "OUT Punches": 1,
+            "Status": "Absent/No IN",
+        })
+        return result.sort_values(["Date", "Employee Code"]).reset_index(drop=True)
+
+    anchors = (
+        ins.drop_duplicates(["Employee Code", "Date"], keep="first")
+        [["Employee Code", "Date", "Punch Timestamp", "Employee Name", "Department", "Location Name"]]
+        .rename(columns={"Punch Timestamp": "First IN"})
+        .copy()
+    )
+    in_counts = ins.groupby(["Employee Code", "Date"]).size().rename("IN Punches")
+    anchors = anchors.merge(in_counts, on=["Employee Code", "Date"], how="left")
+    anchors["Next IN"] = anchors.groupby("Employee Code", sort=False)["First IN"].shift(-1)
+
+    if not outs.empty:
+        out_work = outs.reset_index().rename(columns={"index": "Punch ID"})
+        right = anchors[["Employee Code", "Date", "First IN", "Next IN"]].rename(
+            columns={"Date": "Anchor Date"}
+        )
+        matched = pd.merge_asof(
+            out_work.sort_values("Punch Timestamp"),
+            right.sort_values("First IN"),
+            left_on="Punch Timestamp", right_on="First IN",
+            by="Employee Code", direction="backward", allow_exact_matches=False,
+        )
+        matched = matched[
+            matched["First IN"].notna()
+            & (matched["Punch Timestamp"] <= matched["First IN"] + pd.Timedelta(hours=24))
+            & (matched["Next IN"].isna() | (matched["Punch Timestamp"] < matched["Next IN"]))
+        ]
+        last_outs = (
+            matched.sort_values("Punch Timestamp")
+            .drop_duplicates(["Employee Code", "Anchor Date"], keep="last")
+            [["Employee Code", "Anchor Date", "Punch Timestamp", "Punch ID"]]
+            .rename(columns={"Anchor Date": "Date", "Punch Timestamp": "Last OUT"})
+        )
+        consumed_ids = set(last_outs["Punch ID"].tolist())
+    else:
+        last_outs = pd.DataFrame({
+            "Employee Code": pd.Series(dtype="object"),
+            "Date": pd.Series(dtype=anchors["Date"].dtype),
+            "Last OUT": pd.Series(dtype="datetime64[ns]"),
+            "Punch ID": pd.Series(dtype="int64"),
+        })
+        consumed_ids = set()
+
+    daily = anchors.merge(last_outs[["Employee Code", "Date", "Last OUT"]],
+                          on=["Employee Code", "Date"], how="left")
+    daily["Working Hours"] = daily["Last OUT"] - daily["First IN"]
+    daily["Duty Hours"] = duty
+    daily["OT Hours"] = (daily["Working Hours"] - duty).clip(lower=pd.Timedelta(0))
+    daily["Short Hours"] = (duty - daily["Working Hours"]).clip(lower=pd.Timedelta(0))
+    out_counts = outs.groupby(["Employee Code", "Date"]).size().rename("OUT Punches")
+    daily = daily.merge(out_counts, on=["Employee Code", "Date"], how="left")
+    daily["OUT Punches"] = daily["OUT Punches"].fillna(0).astype(int)
+    daily["Status"] = "Present"
+    daily = daily.rename(columns={"Location Name": "Location"})
+    daily["First IN"] = daily["First IN"].dt.time
+    daily["Last OUT"] = pd.to_datetime(daily["Last OUT"]).dt.time
+    daily["Date"] = daily["Date"].dt.date
+
+    if not outs.empty:
+        unpaired = outs.reset_index().rename(columns={"index": "Punch ID"})
+        unpaired = unpaired[~unpaired["Punch ID"].isin(consumed_ids)]
+        in_dates = anchors[["Employee Code", "Date"]].drop_duplicates()
+        unpaired = unpaired.merge(in_dates.assign(_has_in=True),
+                                  on=["Employee Code", "Date"], how="left")
+        unpaired = unpaired[unpaired["_has_in"].isna()]
+        if not unpaired.empty:
+            absent = unpaired.drop_duplicates(["Employee Code", "Date"], keep="first")
+            absent_rows = pd.DataFrame({
+                "Employee Code": absent["Employee Code"].to_numpy(),
+                "Employee Name": absent["Employee Name"].to_numpy(),
+                "Department": absent["Department"].to_numpy(),
+                "Location": absent["Location Name"].to_numpy(),
+                "Date": absent["Date"].dt.date.to_numpy(),
+                "First IN": None,
+                "Last OUT": absent["Punch Timestamp"].dt.time.to_numpy(),
+                "Working Hours": pd.NaT,
+                "Duty Hours": duty,
+                "OT Hours": pd.Timedelta(0),
+                "Short Hours": pd.Timedelta(0),
+                "IN Punches": 0,
+                "OUT Punches": 1,
+                "Status": "Absent/No IN",
             })
-        for out_date, day_outs in out_rows.groupby("Date"):
-            unpaired = day_outs[~day_outs.index.isin(consumed_out_ids)]
-            if unpaired.empty or out_date in in_dates:
-                continue
-            first_out = unpaired.iloc[0]
-            rows.append({
-                "Employee Code": str(code), "Employee Name": first_out["Employee Name"],
-                "Department": first_out["Department"], "Location": first_out["Location Name"],
-                "Date": pd.Timestamp(out_date).date(), "First IN": None,
-                "Last OUT": first_out["Punch Timestamp"].time(), "Working Hours": pd.NaT,
-                "Duty Hours": timedelta(hours=float(duty_hours)), "OT Hours": timedelta(0),
-                "Short Hours": timedelta(0), "IN Punches": 0, "OUT Punches": int(len(unpaired)),
-                "Status": "Absent/No IN"
-            })
-    out = pd.DataFrame(rows)
-    for c in ["Working Hours", "Duty Hours", "OT Hours", "Short Hours"]:
-        if c in out.columns:
-            out[c] = out[c].apply(format_td)
-    return out.sort_values(["Date", "Employee Code"]).reset_index(drop=True)
+            daily = pd.concat([daily, absent_rows], ignore_index=True)
+
+    for col in ["Working Hours", "Duty Hours", "OT Hours", "Short Hours"]:
+        daily[col] = daily[col].map(format_td)
+    return daily.sort_values(["Date", "Employee Code"]).reset_index(drop=True)
+
 def build_salary_report(daily, categories, employee_master, duty_hours=9):
     if daily.empty:
         return pd.DataFrame()
