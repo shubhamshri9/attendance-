@@ -257,6 +257,35 @@ def hours_float(td):
         return 0.0
     return max(0.0, td.total_seconds() / 3600)
 
+
+def duration_hours(value):
+    """Convert formatted HH:MM / timedelta values to decimal hours safely."""
+    if value is None:
+        return 0.0
+    try:
+        if pd.isna(value):
+            return 0.0
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, pd.Timedelta):
+        return max(0.0, value.total_seconds() / 3600)
+    s = str(value).strip()
+    if not s:
+        return 0.0
+    # Our reports display durations as HH:MM; parse explicitly because
+    # pandas may reject this ambiguous format in newer versions.
+    parts = s.split(":")
+    if len(parts) == 2:
+        try:
+            hours, minutes = int(parts[0]), int(parts[1])
+            return max(0.0, hours + minutes / 60.0)
+        except ValueError:
+            pass
+    td = pd.to_timedelta(s, errors="coerce")
+    if pd.isna(td):
+        return 0.0
+    return max(0.0, td.total_seconds() / 3600)
+
 def format_hours_hm(value):
     try:
         total_minutes = max(0, int(round(float(value) * 60)))
@@ -426,7 +455,7 @@ def build_salary_report(daily, categories, employee_master, duty_hours=9):
         return pd.DataFrame()
     d = daily.copy()
     d["Date"] = pd.to_datetime(d["Date"])
-    d["OT Hours Decimal"] = d["OT Hours"].apply(lambda x: hours_float(pd.to_timedelta(x)))
+    d["OT Hours Decimal"] = d["OT Hours"].apply(lambda x: duration_hours(x))
     attendance = d.groupby(["Employee Code", "Employee Name"], as_index=False).agg(
         Present_Days=("Date", "nunique"),
         OT_Hours=("OT Hours Decimal", "sum"),
@@ -680,7 +709,7 @@ if page == "📊 Dashboard":
         c[0].metric("Punch Records", f"{len(df):,}")
         c[1].metric("Employees", f"{df['employee_code'].nunique():,}")
         c[2].metric("Present Days", f"{daily.shape[0]:,}")
-        ot_total = sum(hours_float(pd.to_timedelta(x)) for x in daily["OT Hours"])
+        ot_total = sum(duration_hours(x) for x in daily["OT Hours"])
         c[3].metric("OT Hours", format_hours_hm(ot_total))
         c[4].metric("Categories", f"{categories['category'].nunique():,}")
         st.subheader("Latest Punching Data")
@@ -730,7 +759,7 @@ elif page == "⏱️ Attendance & OT":
         att = att.map(lambda x: 1 if x == "Present" else 0)
         att["Grand Total"] = att.sum(axis=1)
         ot = daily.copy()
-        ot["OT Hours Decimal"] = ot["OT Hours"].apply(lambda x: hours_float(pd.to_timedelta(x)))
+        ot["OT Hours Decimal"] = ot["OT Hours"].apply(lambda x: duration_hours(x))
         otm = ot.pivot_table(index=["Employee Code","Employee Name"], columns="Date", values="OT Hours Decimal", aggfunc="sum", fill_value=0)
         otm["OT Grand Total Hours"] = otm.sum(axis=1)
         otm_display = otm.copy()
@@ -918,7 +947,7 @@ elif page == "📑 Reports":
         att = att.map(lambda x: 1 if x == "Present" else 0)
         att["Grand Total"] = att.sum(axis=1)
         ot = daily.copy()
-        ot["OT Hours Decimal"] = ot["OT Hours"].apply(lambda x: hours_float(pd.to_timedelta(x)))
+        ot["OT Hours Decimal"] = ot["OT Hours"].apply(lambda x: duration_hours(x))
         otm = ot.pivot_table(index=["Employee Code","Employee Name"], columns="Date", values="OT Hours Decimal", aggfunc="sum", fill_value=0)
         otm["OT Grand Total Hours"] = otm.sum(axis=1)
         otm_display = otm.copy()
