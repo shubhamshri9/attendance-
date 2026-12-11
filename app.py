@@ -247,16 +247,23 @@ def parse_time(value):
 def format_td(td):
     if pd.isna(td) or td is None:
         return ""
-    total = max(0, int(td.total_seconds()))
-    h, rem = divmod(total, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
+    total_minutes = max(0, int(td.total_seconds() // 60))
+    h, m = divmod(total_minutes, 60)
+    return f"{h:02d}:{m:02d}"
 
 
 def hours_float(td):
     if td is None or pd.isna(td):
         return 0.0
     return max(0.0, td.total_seconds() / 3600)
+
+def format_hours_hm(value):
+    try:
+        total_minutes = max(0, int(round(float(value) * 60)))
+    except (TypeError, ValueError):
+        total_minutes = 0
+    h, m = divmod(total_minutes, 60)
+    return f"{h:02d}:{m:02d}"
 
 
 def normalize_punching(raw):
@@ -290,47 +297,75 @@ def normalize_punching(raw):
 
 
 @st.cache_data(show_spinner=False)
-def build_daily_report(punches, duty_hours=8):
+def build_daily_report(punches, duty_hours=9):
+    """Pair each day's first IN with its last valid OUT, including a next-day OUT."""
     if punches.empty:
         return pd.DataFrame()
     x = punches.copy()
-    x["Date"] = pd.to_datetime(x["Transaction Date"])
-    x["Time"] = x["Time Parsed"].apply(lambda t: datetime.combine(date.today(), t) if t else pd.NaT)
+    x["Date"] = pd.to_datetime(x["Transaction Date"], errors="coerce").dt.normalize()
+    x["Punch Timestamp"] = x.apply(
+        lambda r: pd.Timestamp.combine(r["Date"].date(), r["Time Parsed"])
+        if pd.notna(r["Date"]) and r["Time Parsed"] is not None and not pd.isna(r["Time Parsed"])
+        else pd.NaT, axis=1
+    )
+    x = x.dropna(subset=["Date", "Punch Timestamp"])
+    x["ENTRY/EXIT"] = x["ENTRY/EXIT"].apply(normalize_direction)
     rows = []
-    for (code, dt), g in x.groupby(["Employee Code", "Date"]):
-        g = g.sort_values("Time")
-        ins = g.loc[g["ENTRY/EXIT"] == "IN", "Time"]
-        outs = g.loc[g["ENTRY/EXIT"] == "OUT", "Time"]
-        first_in = ins.min() if not ins.empty else pd.NaT
-        last_out = outs.max() if not outs.empty else pd.NaT
-        work = (last_out - first_in) if pd.notna(first_in) and pd.notna(last_out) else pd.NaT
-        duty = timedelta(hours=float(duty_hours))
-        ot = max(work - duty, timedelta(0)) if pd.notna(work) else timedelta(0)
-        short = max(duty - work, timedelta(0)) if pd.notna(work) else timedelta(0)
-        rows.append({
-            "Employee Code": str(code),
-            "Employee Name": g["Employee Name"].iloc[0],
-            "Department": g["Department"].iloc[0],
-            "Location": g["Location Name"].iloc[0],
-            "Date": dt.date(),
-            "First IN": first_in.time() if pd.notna(first_in) else None,
-            "Last OUT": last_out.time() if pd.notna(last_out) else None,
-            "Working Hours": work,
-            "Duty Hours": duty,
-            "OT Hours": ot,
-            "Short Hours": short,
-            "IN Punches": int((g["ENTRY/EXIT"] == "IN").sum()),
-            "OUT Punches": int((g["ENTRY/EXIT"] == "OUT").sum()),
-            "Status": "Present" if pd.notna(first_in) else "Absent/No IN",
-        })
+    consumed_out_ids = set()
+    for code, emp in x.groupby("Employee Code", sort=False):
+        emp = emp.sort_values("Punch Timestamp")
+        in_rows = emp[emp["ENTRY/EXIT"] == "IN"]
+        out_rows = emp[emp["ENTRY/EXIT"] == "OUT"]
+        in_dates = sorted(in_rows["Date"].dropna().unique())
+        for i, anchor_date in enumerate(in_dates):
+            day_ins = in_rows[in_rows["Date"] == anchor_date]
+            first_in_row = day_ins.iloc[0]
+            first_in = first_in_row["Punch Timestamp"]
+            next_in = None
+            if i + 1 < len(in_dates):
+                next_in = in_rows[in_rows["Date"] == in_dates[i + 1]].iloc[0]["Punch Timestamp"]
+            eligible = out_rows[out_rows["Punch Timestamp"] > first_in]
+            if next_in is not None:
+                eligible = eligible[eligible["Punch Timestamp"] < next_in]
+            eligible = eligible[eligible["Punch Timestamp"] <= first_in + pd.Timedelta(hours=24)]
+            last_out_row = eligible.iloc[-1] if not eligible.empty else None
+            last_out = last_out_row["Punch Timestamp"] if last_out_row is not None else pd.NaT
+            if last_out_row is not None:
+                consumed_out_ids.add(last_out_row.name)
+            work = last_out - first_in if pd.notna(last_out) else pd.NaT
+            duty = timedelta(hours=float(duty_hours))
+            ot = max(work - duty, timedelta(0)) if pd.notna(work) else timedelta(0)
+            short = max(duty - work, timedelta(0)) if pd.notna(work) else timedelta(0)
+            rows.append({
+                "Employee Code": str(code), "Employee Name": first_in_row["Employee Name"],
+                "Department": first_in_row["Department"], "Location": first_in_row["Location Name"],
+                "Date": pd.Timestamp(anchor_date).date(),
+                "First IN": first_in.time(), "Last OUT": last_out.time() if pd.notna(last_out) else None,
+                "Working Hours": work, "Duty Hours": duty, "OT Hours": ot, "Short Hours": short,
+                "IN Punches": int(len(day_ins)),
+                "OUT Punches": int(((emp["Date"] == anchor_date) & (emp["ENTRY/EXIT"] == "OUT")).sum()),
+                "Status": "Present"
+            })
+        for out_date, day_outs in out_rows.groupby("Date"):
+            unpaired = day_outs[~day_outs.index.isin(consumed_out_ids)]
+            if unpaired.empty or out_date in in_dates:
+                continue
+            first_out = unpaired.iloc[0]
+            rows.append({
+                "Employee Code": str(code), "Employee Name": first_out["Employee Name"],
+                "Department": first_out["Department"], "Location": first_out["Location Name"],
+                "Date": pd.Timestamp(out_date).date(), "First IN": None,
+                "Last OUT": first_out["Punch Timestamp"].time(), "Working Hours": pd.NaT,
+                "Duty Hours": timedelta(hours=float(duty_hours)), "OT Hours": timedelta(0),
+                "Short Hours": timedelta(0), "IN Punches": 0, "OUT Punches": int(len(unpaired)),
+                "Status": "Absent/No IN"
+            })
     out = pd.DataFrame(rows)
     for c in ["Working Hours", "Duty Hours", "OT Hours", "Short Hours"]:
         if c in out.columns:
             out[c] = out[c].apply(format_td)
-    return out.sort_values(["Date", "Employee Code"])
-
-
-def build_salary_report(daily, categories, employee_master, duty_hours=8):
+    return out.sort_values(["Date", "Employee Code"]).reset_index(drop=True)
+def build_salary_report(daily, categories, employee_master, duty_hours=9):
     if daily.empty:
         return pd.DataFrame()
     d = daily.copy()
@@ -509,7 +544,7 @@ page = st.sidebar.radio("Navigation", [
     "⏱️ Attendance & OT", "💰 Salary & Wages", "⚙️ Salary Master", "📑 Reports"
 ])
 st.sidebar.divider()
-duty_hours = st.sidebar.number_input("Standard Duty Hours / Day", min_value=1.0, max_value=24.0, value=8.0, step=0.5)
+duty_hours = st.sidebar.number_input("Standard Duty Hours / Day", min_value=1.0, max_value=24.0, value=9.0, step=0.5)
 if st.sidebar.button("Logout", use_container_width=True):
     st.session_state.logged_in = False
     st.rerun()
@@ -524,7 +559,7 @@ df = load_data()
 # ============================================================
 if page == "📤 Upload Data":
     st.title("📤 Upload Punching Data")
-    st.info("Upload Excel/CSV. Entry/in are treated as IN; Exit/out are treated as OUT. Multiple punches are retained, but salary/OT uses first IN and last OUT for each employee/day.")
+    st.info("Upload Excel/CSV. Entry/in are treated as IN; Exit/out are treated as OUT. Multiple punches are retained, but salary/OT pairs the first IN with the last OUT for each shift, including an OUT punch on the following date.")
     uploaded = st.file_uploader("Upload Excel or CSV", type=["xlsx","xls","csv"], help="For large files, CSV is generally faster than Excel.")
     if uploaded:
         try:
@@ -590,7 +625,7 @@ if page == "📊 Dashboard":
         c[1].metric("Employees", f"{df['employee_code'].nunique():,}")
         c[2].metric("Present Days", f"{daily.shape[0]:,}")
         ot_total = sum(hours_float(pd.to_timedelta(x)) for x in daily["OT Hours"])
-        c[3].metric("OT Hours", f"{ot_total:,.2f}")
+        c[3].metric("OT Hours", format_hours_hm(ot_total))
         c[4].metric("Categories", f"{categories['category'].nunique():,}")
         st.subheader("Latest Punching Data")
         st.dataframe(df.head(100), use_container_width=True, hide_index=True)
@@ -633,7 +668,7 @@ elif page == "⏱️ Attendance & OT":
     if daily.empty:
         st.info("No attendance data available.")
     else:
-        st.caption("Calculation: First IN + Last OUT for each employee/date. Middle punches are ignored for working-hour and OT calculation.")
+        st.caption("Calculation: First IN + last valid OUT for each shift, including next-day OUT punches. OT starts after configured duty hours and retains actual minutes (HH:MM).")
 
         att = daily.pivot_table(index=["Employee Code","Employee Name"], columns="Date", values="Status", aggfunc="first")
         att = att.map(lambda x: 1 if x == "Present" else 0)
@@ -642,6 +677,9 @@ elif page == "⏱️ Attendance & OT":
         ot["OT Hours Decimal"] = ot["OT Hours"].apply(lambda x: hours_float(pd.to_timedelta(x)))
         otm = ot.pivot_table(index=["Employee Code","Employee Name"], columns="Date", values="OT Hours Decimal", aggfunc="sum", fill_value=0)
         otm["OT Grand Total Hours"] = otm.sum(axis=1)
+        otm_display = otm.copy()
+        for col in otm_display.columns:
+            otm_display[col] = otm_display[col].map(format_hours_hm)
 
         # Keep the page compact: users can open the View panel when they need details.
         st.subheader("Attendance & OT Records")
@@ -652,13 +690,13 @@ elif page == "⏱️ Attendance & OT":
             st.markdown("**Attendance Matrix**")
             st.dataframe(att, use_container_width=True)
             st.markdown("**OT Matrix**")
-            st.dataframe(otm, use_container_width=True)
+            st.dataframe(otm_display, use_container_width=True)
 
         st.subheader("📥 Download Reports")
         download_file = export_excel({
             "Daily Attendance OT": daily.copy(),
             "Attendance Matrix": att.reset_index(),
-            "OT Matrix": otm.reset_index()
+            "OT Matrix": otm_display.reset_index()
         })
         csv_data = daily.to_csv(index=False).encode("utf-8-sig")
         d1, d2 = st.columns(2)
@@ -780,12 +818,13 @@ elif page == "💰 Salary & Wages":
                 c = st.columns(6)
                 c[0].metric("Employees", len(salary))
                 c[1].metric("Present Days", int(salary["Present Days"].sum()))
-                c[2].metric("OT Hours", f"{salary['OT Hours'].sum():,.2f}")
+                c[2].metric("OT Hours", format_hours_hm(salary["OT Hours"].sum()))
                 c[3].metric("Regular Wages", money(salary["Regular Wages"].sum()))
                 c[4].metric("OT Wages", money(salary["OT Wages"].sum()))
                 c[5].metric("Net Payable", money(salary["Net Payable"].sum()))
                 st.subheader("Employee-wise Salary / Wage Calculation")
                 display = salary.copy()
+                display["OT Hours"] = display["OT Hours"].map(format_hours_hm)
                 for col in ["Daily Wage","Regular Wages","OT Rate","OT Wages","Attendance Allowance Total","Food Allowance Total","Travel Allowance Total","Other Allowance Total","Extra Wages","Extra Allowance","Gross Wages","Deduction","Net Payable"]:
                     display[col] = display[col].map(lambda x: round(float(x),2))
                 st.dataframe(display, use_container_width=True, hide_index=True)
@@ -803,8 +842,12 @@ elif page == "💰 Salary & Wages":
                     Deduction=("Deduction","sum"),
                     Net_Payable=("Net Payable","sum"),
                 )
-                st.dataframe(cat_summary, use_container_width=True, hide_index=True)
-                xlsx = export_excel({"Salary Wages": salary, "Category Summary": cat_summary, "Daily Attendance": period_daily})
+                cat_summary_display = cat_summary.copy()
+                cat_summary_display["OT_Hours"] = cat_summary_display["OT_Hours"].map(format_hours_hm)
+                st.dataframe(cat_summary_display, use_container_width=True, hide_index=True)
+                salary_export = salary.copy()
+                salary_export["OT Hours"] = salary_export["OT Hours"].map(format_hours_hm)
+                xlsx = export_excel({"Salary Wages": salary_export, "Category Summary": cat_summary_display, "Daily Attendance": period_daily})
                 st.download_button("📥 Download Salary & Wages Excel", xlsx, file_name=f"Salary_Wages_{from_d}_{to_d}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # ============================================================
@@ -822,8 +865,11 @@ elif page == "📑 Reports":
         ot["OT Hours Decimal"] = ot["OT Hours"].apply(lambda x: hours_float(pd.to_timedelta(x)))
         otm = ot.pivot_table(index=["Employee Code","Employee Name"], columns="Date", values="OT Hours Decimal", aggfunc="sum", fill_value=0)
         otm["OT Grand Total Hours"] = otm.sum(axis=1)
+        otm_display = otm.copy()
+        for col in otm_display.columns:
+            otm_display[col] = otm_display[col].map(format_hours_hm)
         salary = build_salary_report(daily, load_categories(), load_employee_salary(), duty_hours)
-        xlsx = export_excel({"Daily Attendance": daily, "Attendance Matrix": att.reset_index(), "OT Matrix": otm.reset_index(), "Salary Wages": salary})
+        xlsx = export_excel({"Daily Attendance": daily, "Attendance Matrix": att.reset_index(), "OT Matrix": otm_display.reset_index(), "Salary Wages": salary.assign(**{"OT Hours": salary["OT Hours"].map(format_hours_hm)})})
         st.download_button("📥 Download Complete HR Excel Report", xlsx, file_name="HR_Attendance_OT_Salary_Report.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.write("The Excel contains Daily Attendance, Attendance Matrix, OT Matrix and Salary/Wages.")
 
